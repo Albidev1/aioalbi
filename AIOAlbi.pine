@@ -1,0 +1,364 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════
+//  AIO ALBI  —  All-in-One chart toolkit
+//  v1.1
+//
+//  • Multi-timeframe EMAs (21 from 5m, 200 from D1) on any chart timeframe
+//  • Current day high / low                (yellow)
+//  • Previous day high / low               (purple)
+//  • Previous week high / low              (orange)
+//  • Unfilled D1 Fair Value Gaps           (blue box + dotted mid line)
+//  • Untouched daily swing highs / lows + daily open   (dark orange, off by default)
+//  • VWAP suite: session VWAP (identical to TradingView's built-in) plus
+//    anchored weekly / monthly VWAP, accumulated on a higher timeframe so the
+//    whole period is covered even on a free plan's short intraday history
+//
+//  Design notes: every level is drawn as a single ray that is rebuilt only on
+//  the last bar, so the chart stays clean — no stepped historical plots, no
+//  price-scale clutter, no status-line spam.
+// ═══════════════════════════════════════════════════════════════════════════
+
+indicator("AIO Albi", "AIO ALBI", overlay = true, max_lines_count = 500, max_boxes_count = 500, max_labels_count = 500)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  INPUTS
+// ─────────────────────────────────────────────────────────────────────────────
+gGen = "─── General ───"
+showLbls  = input.bool(true, "Level labels", group = gGen, inline = "g1")
+lblSizeIn = input.string("tiny", "", options = ["tiny", "small", "normal"], group = gGen, inline = "g1")
+lblOff    = input.int(3, "offset (bars)", minval = 0, maxval = 100, group = gGen, inline = "g1")
+
+gEma = "─── EMAs ───"
+useFast  = input.bool(true, "Fast EMA", group = gEma, inline = "e1")
+fastLen  = input.int(21, "len", minval = 1, group = gEma, inline = "e1")
+fastTf   = input.timeframe("5", "tf", group = gEma, inline = "e1")
+fastCol  = input.color(color.red, "", group = gEma, inline = "e1")
+fastW    = input.int(1, "w", minval = 1, maxval = 4, group = gEma, inline = "e1")
+
+useSlow  = input.bool(true, "Slow EMA", group = gEma, inline = "e2")
+slowLen  = input.int(200, "len", minval = 1, group = gEma, inline = "e2")
+slowTf   = input.timeframe("D", "tf", group = gEma, inline = "e2")
+slowCol  = input.color(color.yellow, "", group = gEma, inline = "e2")
+slowW    = input.int(2, "w", minval = 1, maxval = 4, group = gEma, inline = "e2")
+
+gLvl = "─── Daily / Weekly levels ───"
+useCurD = input.bool(true, "Current day H/L", group = gLvl, inline = "l1")
+curDCol = input.color(color.yellow, "", group = gLvl, inline = "l1")
+usePrvD = input.bool(true, "Previous day H/L", group = gLvl, inline = "l2")
+prvDCol = input.color(color.purple, "", group = gLvl, inline = "l2")
+usePrvW = input.bool(true, "Previous week H/L", group = gLvl, inline = "l3")
+prvWCol = input.color(color.orange, "", group = gLvl, inline = "l3")
+
+gFvg = "─── D1 Fair Value Gaps ───"
+useFvg    = input.bool(true, "Show unfilled D1 FVGs", group = gFvg)
+fvgCol    = input.color(color.blue, "Colour", group = gFvg, inline = "f1")
+fvgTrans  = input.int(88, "box transp.", minval = 0, maxval = 100, group = gFvg, inline = "f1")
+fvgMidTr  = input.int(45, "line transp.", minval = 0, maxval = 100, group = gFvg, inline = "f1")
+fvgMax    = input.int(8, "Max gaps kept", minval = 1, maxval = 40, group = gFvg, inline = "f2")
+fvgShrink = input.bool(true, "Shrink partially filled", group = gFvg, inline = "f2")
+fvgMid    = input.bool(true, "Dotted mid line", group = gFvg)
+
+gSwg = "─── Daily swings / open ───"
+useSwing  = input.bool(false, "Untouched daily swing H/L", group = gSwg)
+swingLb   = input.int(2, "Pivot strength (daily bars)", minval = 1, maxval = 10, group = gSwg)
+swingDays = input.int(14, "Max age (daily bars)", minval = 2, maxval = 60, group = gSwg)
+useDOpen  = input.bool(false, "Current daily open", group = gSwg)
+swingCol  = input.color(#FF8C00, "Colour", group = gSwg)
+
+gVwap = "─── VWAP ───"
+useSessVwap = input.bool(false, "Session VWAP", group = gVwap, inline = "v1")
+sessVwapCol = input.color(color.aqua, "", group = gVwap, inline = "v1")
+sessVwapW   = input.int(2, "w", minval = 1, maxval = 4, group = gVwap, inline = "v1")
+
+useWVwapPrv = input.bool(false, "Weekly VWAP — previous", group = gVwap, inline = "v2")
+useWVwapCur = input.bool(false, "current", group = gVwap, inline = "v2")
+wVwapCol    = input.color(#26C6DA, "", group = gVwap, inline = "v2")
+
+useMVwapPrv = input.bool(false, "Monthly VWAP — previous", group = gVwap, inline = "v3")
+useMVwapCur = input.bool(false, "current", group = gVwap, inline = "v3")
+mVwapCol    = input.color(#AB47BC, "", group = gVwap, inline = "v3")
+
+vwapW   = input.int(1, "Anchored ray width", minval = 1, maxval = 4, group = gVwap)
+wVwapTf = input.timeframe("60", "Weekly calc tf", group = gVwap, inline = "v4")
+mVwapTf = input.timeframe("60", "Monthly calc tf", group = gVwap, inline = "v4", tooltip = "Anchored VWAPs are accumulated on this timeframe instead of the chart timeframe. On a free plan the 1m history is far too short to span a whole week or month, so 60m (or higher) is used to reach back far enough. Anything lower than the chart timeframe is clamped to the chart timeframe automatically. Source is hlc3, same as the built-in VWAP.")
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+lblSz = lblSizeIn == "tiny" ? size.tiny : lblSizeIn == "small" ? size.small : size.normal
+bSpan = timeframe.in_seconds(timeframe.period) * 1000
+
+var array<line>  LNS = array.new<line>()
+var array<box>   BXS = array.new<box>()
+var array<label> LBS = array.new<label>()
+
+clearAll() =>
+    if array.size(LNS) > 0
+        for l in LNS
+            line.delete(l)
+        array.clear(LNS)
+    if array.size(BXS) > 0
+        for b in BXS
+            box.delete(b)
+        array.clear(BXS)
+    if array.size(LBS) > 0
+        for t in LBS
+            label.delete(t)
+        array.clear(LBS)
+
+// one right-extending ray + optional floating tag
+ray(float px, int t0, color c, int w, string txt) =>
+    if not na(px) and not na(t0)
+        array.push(LNS, line.new(t0, px, time, px, xloc = xloc.bar_time, extend = extend.right, color = c, width = w))
+        if showLbls and txt != ""
+            array.push(LBS, label.new(time + bSpan * lblOff, px, txt, xloc = xloc.bar_time, style = label.style_none, textcolor = c, size = lblSz))
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  MTF EMAs
+// ─────────────────────────────────────────────────────────────────────────────
+emaOf(int len) => ta.ema(close, len)
+
+emaFast = request.security(syminfo.tickerid, fastTf, emaOf(fastLen), lookahead = barmerge.lookahead_off)
+emaSlow = request.security(syminfo.tickerid, slowTf, emaOf(slowLen), lookahead = barmerge.lookahead_off)
+
+plot(useFast ? emaFast : na, "Fast EMA", fastCol, fastW, display = display.pane)
+plot(useSlow ? emaSlow : na, "Slow EMA", slowCol, slowW, display = display.pane)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  DAY / WEEK TRACKING  (chart context — no repaint, no lookahead)
+// ─────────────────────────────────────────────────────────────────────────────
+newD = timeframe.change("D")
+newW = timeframe.change("W")
+
+var float dHi = na
+var float dLo = na
+var float dOp = na
+var int   dSt = na
+var float pdHi = na
+var float pdLo = na
+var int   pdSt = na
+
+if newD or na(dSt)
+    pdHi := dHi
+    pdLo := dLo
+    pdSt := dSt
+    dHi  := high
+    dLo  := low
+    dOp  := open
+    dSt  := time
+else
+    dHi := math.max(dHi, high)
+    dLo := math.min(dLo, low)
+
+var float wHi = na
+var float wLo = na
+var int   wSt = na
+var float pwHi = na
+var float pwLo = na
+var int   pwSt = na
+
+if newW or na(wSt)
+    pwHi := wHi
+    pwLo := wLo
+    pwSt := wSt
+    wHi  := high
+    wLo  := low
+    wSt  := time
+else
+    wHi := math.max(wHi, high)
+    wLo := math.min(wLo, low)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  D1 FAIR VALUE GAPS  (computed in the daily context, only unfilled kept)
+// ─────────────────────────────────────────────────────────────────────────────
+dailyFvg(int maxN, bool shrink) =>
+    var array<float> tp = array.new<float>()
+    var array<float> bt = array.new<float>()
+    var array<int>   tm = array.new<int>()
+    var array<bool>  bl = array.new<bool>()
+
+    // 1) fill / invalidate what already exists, using this daily bar
+    if array.size(tp) > 0
+        for i = array.size(tp) - 1 to 0
+            float t = array.get(tp, i)
+            float b = array.get(bt, i)
+            bool  up = array.get(bl, i)
+            bool  dead = false
+            if up
+                if low <= b
+                    dead := true
+                else if shrink and low < t
+                    array.set(tp, i, low)
+            else
+                if high >= t
+                    dead := true
+                else if shrink and high > b
+                    array.set(bt, i, high)
+            if dead
+                array.remove(tp, i)
+                array.remove(bt, i)
+                array.remove(tm, i)
+                array.remove(bl, i)
+
+    // 2) register a gap completed by this daily bar
+    if bar_index > 2
+        if low > high[2]
+            array.push(bt, high[2])
+            array.push(tp, low)
+            array.push(tm, time[2])
+            array.push(bl, true)
+        else if high < low[2]
+            array.push(bt, high)
+            array.push(tp, low[2])
+            array.push(tm, time[2])
+            array.push(bl, false)
+
+    // 3) keep only the newest maxN
+    while array.size(tp) > maxN
+        array.shift(tp)
+        array.shift(bt)
+        array.shift(tm)
+        array.shift(bl)
+
+    [tp, bt, tm]
+
+[fvgTop, fvgBot, fvgTm] = request.security(syminfo.tickerid, "D", dailyFvg(fvgMax, fvgShrink), lookahead = barmerge.lookahead_off)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  UNTOUCHED DAILY SWING HIGHS / LOWS
+// ─────────────────────────────────────────────────────────────────────────────
+dailySwings(int lb, int maxAge) =>
+    var array<float> hv = array.new<float>()
+    var array<int>   ht = array.new<int>()
+    var array<float> lv = array.new<float>()
+    var array<int>   lt = array.new<int>()
+
+    int cutoff = na(time[maxAge]) ? 0 : time[maxAge]
+
+    // drop levels this daily bar has traded through, and stale ones
+    if array.size(hv) > 0
+        for i = array.size(hv) - 1 to 0
+            if high >= array.get(hv, i) or array.get(ht, i) < cutoff
+                array.remove(hv, i)
+                array.remove(ht, i)
+    if array.size(lv) > 0
+        for i = array.size(lv) - 1 to 0
+            if low <= array.get(lv, i) or array.get(lt, i) < cutoff
+                array.remove(lv, i)
+                array.remove(lt, i)
+
+    float ph = ta.pivothigh(high, lb, lb)
+    float pl = ta.pivotlow(low, lb, lb)
+    if not na(ph)
+        array.push(hv, ph)
+        array.push(ht, time[lb])
+    if not na(pl)
+        array.push(lv, pl)
+        array.push(lt, time[lb])
+
+    [hv, ht, lv, lt]
+
+[swHv, swHt, swLv, swLt] = request.security(syminfo.tickerid, "D", dailySwings(swingLb, swingDays), lookahead = barmerge.lookahead_off)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  VWAP
+//
+//  Session VWAP is the plain ta.vwap on the chart timeframe — it resets at every
+//  session start, which is exactly what TradingView's built-in VWAP does with the
+//  "Session" anchor (source hlc3).
+//
+//  Weekly / monthly VWAP are anchored VWAPs accumulated inside a higher-timeframe
+//  context, because a free plan simply does not hold enough 1m bars to cover a
+//  whole week, let alone a month. "current" is the running value of the period in
+//  progress, "previous" is the finished value of the last completed period, drawn
+//  as a frozen level from that period's open.
+// ─────────────────────────────────────────────────────────────────────────────
+sessVwap = ta.vwap(hlc3)
+plot(useSessVwap ? sessVwap : na, "Session VWAP", sessVwapCol, sessVwapW, display = display.pane)
+
+// never request a timeframe below the chart's own
+chartSec = timeframe.in_seconds(timeframe.period)
+wTf = timeframe.in_seconds(wVwapTf) < chartSec ? timeframe.period : wVwapTf
+mTf = timeframe.in_seconds(mVwapTf) < chartSec ? timeframe.period : mVwapTf
+
+// running VWAP of the period in progress + final VWAP of the previous period
+avwap(simple string anch) =>
+    var float pv   = 0.0
+    var float vv   = 0.0
+    var int   st   = na
+    var float pVal = na
+    var int   pSt  = na
+    if timeframe.change(anch) or na(st)
+        pVal := vv > 0 ? pv / vv : na
+        pSt  := st
+        pv   := 0.0
+        vv   := 0.0
+        st   := time
+    float v = nz(volume)
+    pv += hlc3 * v
+    vv += v
+    float cur = vv > 0 ? pv / vv : na
+    [cur, st, pVal, pSt]
+
+[wVw, wVwSt, pwVw, pwVwSt] = request.security(syminfo.tickerid, wTf, avwap("W"), lookahead = barmerge.lookahead_off)
+[mVw, mVwSt, pmVw, pmVwSt] = request.security(syminfo.tickerid, mTf, avwap("M"), lookahead = barmerge.lookahead_off)
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  RENDER  (last bar only — keeps the chart light)
+// ─────────────────────────────────────────────────────────────────────────────
+if barstate.islast
+    clearAll()
+
+    // levels
+    if useCurD
+        ray(dHi, dSt, curDCol, 1, "DH")
+        ray(dLo, dSt, curDCol, 1, "DL")
+    if usePrvD
+        ray(pdHi, pdSt, prvDCol, 1, "PDH")
+        ray(pdLo, pdSt, prvDCol, 1, "PDL")
+    if usePrvW
+        ray(pwHi, pwSt, prvWCol, 1, "PWH")
+        ray(pwLo, pwSt, prvWCol, 1, "PWL")
+
+    // daily open
+    if useDOpen
+        ray(dOp, dSt, swingCol, 1, "DO")
+
+    // untouched daily swings
+    if useSwing
+        if array.size(swHv) > 0
+            for i = 0 to array.size(swHv) - 1
+                ray(array.get(swHv, i), array.get(swHt, i), swingCol, 1, "SH")
+        if array.size(swLv) > 0
+            for i = 0 to array.size(swLv) - 1
+                ray(array.get(swLv, i), array.get(swLt, i), swingCol, 1, "SL")
+
+    // anchored VWAP levels
+    if useWVwapCur
+        ray(wVw, wVwSt, wVwapCol, vwapW, "WVWAP")
+    if useWVwapPrv
+        ray(pwVw, pwVwSt, wVwapCol, vwapW, "pWVWAP")
+    if useMVwapCur
+        ray(mVw, mVwSt, mVwapCol, vwapW, "MVWAP")
+    if useMVwapPrv
+        ray(pmVw, pmVwSt, mVwapCol, vwapW, "pMVWAP")
+
+    // unfilled D1 FVGs
+    if useFvg and array.size(fvgTop) > 0
+        for i = 0 to array.size(fvgTop) - 1
+            float t = array.get(fvgTop, i)
+            float b = array.get(fvgBot, i)
+            int   x = array.get(fvgTm, i)
+            if not na(t) and not na(b) and not na(x)
+                array.push(BXS, box.new(x, t, time, b, xloc = xloc.bar_time, extend = extend.right, border_width = 0, border_color = color.new(fvgCol, 100), bgcolor = color.new(fvgCol, fvgTrans)))
+                if fvgMid
+                    float m = (t + b) / 2
+                    array.push(LNS, line.new(x, m, time, m, xloc = xloc.bar_time, extend = extend.right, color = color.new(fvgCol, fvgMidTr), style = line.style_dotted, width = 1))
